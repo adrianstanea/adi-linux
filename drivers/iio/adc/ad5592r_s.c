@@ -9,6 +9,7 @@
 #include <linux/bitfield.h>
 #include <linux/module.h>
 #include <linux/spi/spi.h>
+
 #include <linux/iio/iio.h>
 
 #define AD5592R_S_REG_READBACK	0x7
@@ -17,6 +18,26 @@
 
 #define AD5592R_S_ADDR_MASK	GENMASK(14, 11)
 #define AD5592R_S_VAL_MASK	GENMASK(10, 0)
+
+#include <linux/delay.h>
+
+#define AD5592r_S_REG_ADC_SEQ		0x2
+#define AD5592R_S_REG_ADC_CONFIG	0x4
+#define  AD5592R_S_MASK_ADC_CH_EN	GENMASK(5,0)
+#define AD5592R_S_REG_READBACK		0x7
+#define  AD5592R_S_MASK_RDB_EN		BIT(6)
+#define  AD5592R_S_MASK_RDB_REG		GENMASK(5, 2)
+
+#define AD5592R_S_ADDR_MASK		GENMASK(14, 11)
+#define AD5592R_S_VAL_MASK		GENMASK(10, 0)
+#define AD5592R_S_ADC_READ_GENMASK	GENMASK(11, 0)
+#define AD5592r_S_ADC_CHAN(x)		BIT(x)
+#define AD5592R_S_ADC_ADDR_MASK		GENMASK(14, 12)
+#define AD5592R_S_REG_PD_REF_CTRL	0xB
+#define AD5592R_S_MASK_EN_REF		BIT(9)
+#define AD5592R_S_REG_SW_RESET		0xF
+#define AD5592R_S_SW_REST_CMD		0b10110101100
+
 
 
 struct ad5592r_state  {
@@ -90,6 +111,51 @@ static int ad5592r_spi_read_ctl(struct ad5592r_state *st, u8 reg, u16 *val)
 	return 0;
 }
 
+static int ad5592r_read_adc_chan(struct ad5592r_state* st, int chan, int* val)
+{
+	int ret = 0;
+	u16 tmp = 0;
+	u8 addr = 0;
+	dev_info(&st->spi->dev, "read_adc, chan = %d ", chan);
+	dev_info(&st->spi->dev, "read_adc, chan = %lx ", AD5592r_S_ADC_CHAN(chan));
+
+	ret = ad5592r_spi_write(st, AD5592r_S_REG_ADC_SEQ, AD5592r_S_ADC_CHAN(chan));
+	if (ret) 
+	{
+		dev_err(&st->spi->dev, "Writing to ADC_SEQ reg failed ");
+		return ret;
+	}
+	// Wait 1 cycle
+	ret = ad5592r_spi_nop(st, &tmp);
+	if (ret) 
+	{
+		dev_err(&st->spi->dev, "Intermediate noop failed ");
+		return ret;	
+	}
+	// Result available afterwards
+	ret = ad5592r_spi_nop(st, &tmp);
+	if (ret) 
+	{
+		dev_err(&st->spi->dev, "Final conversion read failed");
+		return ret;	
+	}
+
+	tmp = get_unaligned_be16(&tmp);
+
+	addr = (tmp & AD5592R_S_ADC_ADDR_MASK) >> 12;
+	dev_info(&st->spi->dev, "req chan = 0x%x, \trecvd addr = 0x%x", chan, addr);
+	dev_info(&st->spi->dev, "tmp val  %x ", tmp);
+	if(addr != chan) 
+	{
+		dev_err(&st->spi->dev, "Requested channel doesn't match read channel");
+		return -EINVAL;
+	}
+
+	tmp &= AD5592R_S_ADC_READ_GENMASK;
+	*val = tmp;
+	return 0;
+}
+
 
 static int ad5592r_read_raw(struct iio_dev *indio_dev,
 			    struct iio_chan_spec const *chan,
@@ -98,6 +164,8 @@ static int ad5592r_read_raw(struct iio_dev *indio_dev,
 			    long mask)
 {       
         struct ad5592r_state *st = iio_priv(indio_dev);
+
+	int ret = 0;	
 
 	switch (mask)
 	{
@@ -116,6 +184,12 @@ static int ad5592r_read_raw(struct iio_dev *indio_dev,
 		case 4: *val = st->tmp_chan4;
                         break;
 		case 5: *val = st->tmp_chan5;
+		        ret = ad5592r_read_adc_chan(st, chan->channel, val);
+			    if (ret) 
+			   {
+				        dev_err(&st->spi->dev, "Error ar read ADC_CH%d", chan->channel);
+				        return ret;	
+			   }
                         break;
 	       }       
 		return 	IIO_VAL_INT;
@@ -240,17 +314,48 @@ static const struct iio_chan_spec ad5592r_channels[] = {
 
 };
 
+static int ad5592r_init(struct iio_dev *indio_dev)
+{
+	struct ad5592r_state *st = iio_priv(indio_dev);
+	int ret = 0;
+	// enable ADC channels 5 to 0
+
+	ret = ad5592r_spi_write(st, AD5592R_S_REG_SW_RESET, AD5592R_S_SW_REST_CMD);
+	if (ret)
+	{
+		return ret;
+	}
+	usleep_range(250, 300);
+
+	ret = ad5592r_spi_write(st, AD5592R_S_REG_ADC_CONFIG, 
+				  AD5592R_S_MASK_ADC_CH_EN);
+	if (ret)
+	{
+		return ret;
+	}
+	//  enable internal Vref source
+	ret = ad5592r_spi_write(st, AD5592R_S_REG_PD_REF_CTRL, 
+				  AD5592R_S_MASK_EN_REF);
+	if (ret)
+	{
+		return ret;
+	}
+
+	return 0;
+}
+
 static int ad5592r_probe(struct spi_device *spi)
 {
 	struct iio_dev *indio_dev;
-        struct ad5592r_state *st;
+    struct ad5592r_state *st;
+	int ret;
 
 	indio_dev = devm_iio_device_alloc(&spi->dev,sizeof(*st));
 	if(!indio_dev)
 	           return  -ENOMEM;
 
 	st = iio_priv(indio_dev);
-        st->spi = spi;
+    st->spi = spi;
 	spi->mode = 3;
 	st->en = 0;
 	st->tmp_chan0 = 0;
@@ -260,10 +365,17 @@ static int ad5592r_probe(struct spi_device *spi)
 	st->tmp_chan4 = 0;
 	st->tmp_chan5 = 0;	   
        
-        indio_dev->name = "ad5592r_s";
-        indio_dev->info =  &ad5592r_info;
-        indio_dev->channels = ad5592r_channels;
+    indio_dev->name = "ad5592r_s";
+    indio_dev->info =  &ad5592r_info;
+    indio_dev->channels = ad5592r_channels;
 	indio_dev->num_channels =ARRAY_SIZE(ad5592r_channels);
+
+	ret = ad5592r_init(indio_dev); //setez pinii pentru ADC
+	if (ret)
+	{
+		dev_err(&st->spi->dev, "Init failed");
+		return ret;
+	}
     
 	return devm_iio_device_register(&spi->dev,indio_dev);
 }
