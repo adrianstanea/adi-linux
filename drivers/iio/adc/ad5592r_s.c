@@ -12,13 +12,6 @@
 
 #include <linux/iio/iio.h>
 
-#define AD5592R_S_REG_READBACK	0x7
-#define  AD5592R_S_MASK_RDB_EN	BIT(6)
-#define  AD5592R_S_MASK_RDB_REG	GENMASK(5, 2)
-
-#define AD5592R_S_ADDR_MASK	GENMASK(14, 11)
-#define AD5592R_S_VAL_MASK	GENMASK(10, 0)
-
 #include <linux/delay.h>
 
 #define AD5592r_S_REG_ADC_SEQ		0x2
@@ -44,14 +37,25 @@ struct ad5592r_state  {
         
 	struct spi_device *spi;
 	bool en;
-	u16 tmp_chan0;
-	u16 tmp_chan1;
-	u16 tmp_chan2;
-	u16 tmp_chan3;
-	u16 tmp_chan4;
-	u16 tmp_chan5;
-
 };
+
+
+static int ad5592r_spi_write(struct ad5592r_state *st, u16 reg, u16 val)
+{
+        u16 msg = 0;
+        u16 tx = 0;
+        struct spi_transfer xfer  = {
+                .tx_buf = &tx,
+                .len = 2,
+        };
+        msg |= FIELD_PREP(AD5592R_S_ADDR_MASK, reg);
+        msg |= FIELD_PREP(AD5592R_S_VAL_MASK , val);
+        // dev_info(&st->spi->dev, "msg at write = 0%x", msg);
+        put_unaligned_be16(msg, &tx);
+        // dev_info(&st->spi->dev, "tx at write = 0%x", tx);
+        return spi_sync_transfer(st->spi, &xfer, 1);
+}
+
 
 static int ad5592r_spi_nop(struct ad5592r_state *st, u16 *val)
 {
@@ -64,22 +68,6 @@ static int ad5592r_spi_nop(struct ad5592r_state *st, u16 *val)
 	return spi_sync_transfer(st->spi, &xfer, 1);
 }
 
-static int ad5592r_spi_write(struct ad5592r_state *st, u16 reg, u16 val)
-{
-        u16 msg = 0;
-        u16 tx = 0;
-        struct spi_transfer xfer  = {
-                .tx_buf = &tx,
-                .len = 2,
-        };
-        msg |= FIELD_PREP(AD5592R_S_ADDR_MASK, reg);
-        msg |= FIELD_PREP(AD5592R_S_VAL_MASK , val);
-        dev_info(&st->spi->dev, "msg at write = 0%x", msg);
-        put_unaligned_be16(msg, &tx);
-        dev_info(&st->spi->dev, "tx at write = 0%x", tx);
-        return spi_sync_transfer(st->spi, &xfer, 1);
-}
-
 
 static int ad5592r_spi_read_ctl(struct ad5592r_state *st, u8 reg, u16 *val)
 {
@@ -87,19 +75,24 @@ static int ad5592r_spi_read_ctl(struct ad5592r_state *st, u8 reg, u16 *val)
 	u16 msg = 0;
 	u16 rx = 0;
 	int ret;
+
 	struct spi_transfer xfer = {
 		.tx_buf = &tx,
 		.len = 2,
 	};
+
 	msg |= FIELD_PREP(AD5592R_S_ADDR_MASK, AD5592R_S_REG_READBACK);
 	msg |= AD5592R_S_MASK_RDB_EN;
 	msg |= FIELD_PREP(AD5592R_S_MASK_RDB_REG, reg);
+
 	put_unaligned_be16(msg, &tx);
+	
 	ret = spi_sync_transfer(st->spi, &xfer, 1);
 	if (ret){
 		dev_err(&st->spi->dev, "Failed at SPI WR transfer");
 		return ret;
 	}
+
 	ret = ad5592r_spi_nop(st, &rx);
 	if (ret) {
 		dev_err(&st->spi->dev, "Failed at SPI WR NOP transfer");
@@ -116,8 +109,8 @@ static int ad5592r_read_adc_chan(struct ad5592r_state* st, int chan, int* val)
 	int ret = 0;
 	u16 tmp = 0;
 	u8 addr = 0;
-	dev_info(&st->spi->dev, "read_adc, chan = %d ", chan);
-	dev_info(&st->spi->dev, "read_adc, chan = %lx ", AD5592r_S_ADC_CHAN(chan));
+	// dev_info(&st->spi->dev, "read_adc, chan = %d ", chan);
+	// dev_info(&st->spi->dev, "read_adc, chan = %lx ", AD5592r_S_ADC_CHAN(chan));
 
 	ret = ad5592r_spi_write(st, AD5592r_S_REG_ADC_SEQ, AD5592r_S_ADC_CHAN(chan));
 	if (ret) 
@@ -170,28 +163,14 @@ static int ad5592r_read_raw(struct iio_dev *indio_dev,
 	switch (mask)
 	{
 	case IIO_CHAN_INFO_RAW:
-	        switch (chan->channel)
-		{
-		case 0: *val = st->tmp_chan0;
-		         break;
 
-		case 1: *val = st->tmp_chan1;
-                        break;
-		case 2: *val = st->tmp_chan2;
-                        break;
-		case 3: *val = st->tmp_chan3;
-                        break;
-		case 4: *val = st->tmp_chan4;
-                        break;
-		case 5: *val = st->tmp_chan5;
-		        ret = ad5592r_read_adc_chan(st, chan->channel, val);
-			    if (ret) 
-			   {
-				        dev_err(&st->spi->dev, "Error ar read ADC_CH%d", chan->channel);
-				        return ret;	
-			   }
-                        break;
-	       }       
+		ret = ad5592r_read_adc_chan(st, chan->channel, val);
+		if (ret) 
+		{
+			dev_err(&st->spi->dev, "Error ar read ADC_CH%d", chan->channel);
+			return ret;	
+		}
+		   
 		return 	IIO_VAL_INT;
 	case IIO_CHAN_INFO_ENABLE:
 	        *val = st->en;
@@ -211,26 +190,6 @@ static int ad5592r_write_raw(struct iio_dev *indio_dev,
 
 	switch (mask)
 	{
-	case IIO_CHAN_INFO_RAW:
-	        switch (chan->channel)
-		{
-		case 0: st->tmp_chan0 = val;
-		         break;
-
-		case 1: st->tmp_chan1 = val;
-                        break;
-		case 2: st->tmp_chan2 = val;
-                        break;
-		case 3: st->tmp_chan3 = val;
-                        break;
-		case 4: st->tmp_chan4 = val;
-                        break;
-		case 5: st->tmp_chan5 = val;
-                        break;
-		default:
-		        return -EINVAL;
-	       }       
-		return 	0;
 	case IIO_CHAN_INFO_ENABLE:
 	        st->en = val;
 		return 0;		
@@ -347,7 +306,7 @@ static int ad5592r_init(struct iio_dev *indio_dev)
 static int ad5592r_probe(struct spi_device *spi)
 {
 	struct iio_dev *indio_dev;
-    struct ad5592r_state *st;
+	struct ad5592r_state *st;
 	int ret;
 
 	indio_dev = devm_iio_device_alloc(&spi->dev,sizeof(*st));
@@ -355,19 +314,12 @@ static int ad5592r_probe(struct spi_device *spi)
 	           return  -ENOMEM;
 
 	st = iio_priv(indio_dev);
-    st->spi = spi;
-	spi->mode = 3;
+        st->spi = spi;
 	st->en = 0;
-	st->tmp_chan0 = 0;
-	st->tmp_chan1 = 0;
-	st->tmp_chan2 = 0;
-	st->tmp_chan3 = 0;
-	st->tmp_chan4 = 0;
-	st->tmp_chan5 = 0;	   
-       
-    indio_dev->name = "ad5592r_s";
-    indio_dev->info =  &ad5592r_info;
-    indio_dev->channels = ad5592r_channels;
+
+	indio_dev->name = "ad5592r_s";
+	indio_dev->info =  &ad5592r_info;
+	indio_dev->channels = ad5592r_channels;
 	indio_dev->num_channels =ARRAY_SIZE(ad5592r_channels);
 
 	ret = ad5592r_init(indio_dev); //setez pinii pentru ADC
