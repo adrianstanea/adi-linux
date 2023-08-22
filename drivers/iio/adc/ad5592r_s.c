@@ -57,8 +57,9 @@ static int ad5592r_s_spi_write(struct ad5592r_s_state *st, u8 reg, u16 val)
 
 static int ad5592r_s_spi_nop(struct ad5592r_s_state *st, u16 *val)
 {
+	u16 tx = 0;
 	struct spi_transfer xfer = {
-		.tx_buf = 0,
+		.tx_buf = &tx,
 		.rx_buf = val,
 		.len = 2,
 	};
@@ -142,10 +143,9 @@ static int ad5592r_s_spi_read_adc(struct ad5592r_s_state *st, u8 chan, int *val)
 	addr = tmp;
 	addr &= AD5592R_S_ADC_ADDR_MASK;
 	addr = (addr >> 12);
-	dev_info(&st->spi->dev, "req chan = 0x%x; recv chan = 0x%x", chan, addr);
 
 	if (addr != chan) {
-		dev_err(&st->spi->dev, "requested channel doesn't match read channel");
+		dev_err(&st->spi->dev, "req chan = 0x%x; recv chan = 0x%x", chan, addr);
 		return -EINVAL;
 	}
 
