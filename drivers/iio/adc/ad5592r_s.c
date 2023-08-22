@@ -12,6 +12,9 @@
 #include <linux/spi/spi.h>
 #include <linux/iio/iio.h>
 #include <linux/delay.h>
+#include <linux/iio/buffer.h>
+#include <linux/iio/trigger_consumer.h>
+#include <linux/iio/triggered_buffer.h>
 
 #define AD5592R_S_REG_ADC_SEQ		0x2
 #define AD5592R_S_REG_ADC_CFG		0x4
@@ -33,6 +36,8 @@
 #define AD5592R_S_REG_SW_RST		0xF
 #define AD5592R_S_MASK_RST		0x5AC
 
+#define AD5592R_S_MASK_REP		BIT(9)
+
 struct ad5592r_s_state {
 	struct spi_device *spi;
 };
@@ -41,7 +46,6 @@ static int ad5592r_s_spi_write_ctl(struct ad5592r_s_state *st, u8 reg, u16 val)
 {
 	u16 msg = 0;
 	u16 tx = 0;
-
 	struct spi_transfer xfer = {
 		.tx_buf = &tx,
 		.len = 2,
@@ -52,13 +56,14 @@ static int ad5592r_s_spi_write_ctl(struct ad5592r_s_state *st, u8 reg, u16 val)
 
 	put_unaligned_be16(msg, &tx);
 
-	return spi_write(st->spi, &xfer, sizeof(tx));
+	return spi_sync_transfer(st->spi, &xfer, 1);
 }
 
 static int ad5592r_s_nop(struct ad5592r_s_state *st, u16 *val)
 {
+	u16 tx = 0;
 	struct spi_transfer xfer = {
-		.tx_buf = 0,
+		.tx_buf = &tx,
 		.rx_buf = val,
 		.len = 2,
 	};
@@ -68,8 +73,8 @@ static int ad5592r_s_nop(struct ad5592r_s_state *st, u16 *val)
 
 static int ad5592r_s_spi_read_ctl(struct ad5592r_s_state *st, u8 reg, u16 *val)
 {
-	u16 msg = 0;
 	u16 tx = 0;
+	u16 msg = 0;
 	u16 rx = 0;
 	int ret;
 
@@ -85,25 +90,23 @@ static int ad5592r_s_spi_read_ctl(struct ad5592r_s_state *st, u8 reg, u16 *val)
 	put_unaligned_be16(msg, &tx);
 
 	ret = spi_sync_transfer(st->spi, &xfer, 1);
-	if(ret)
-	{
+	if (ret){
 		dev_err(&st->spi->dev, "Failed at SPI WR transfer");
 		return ret;
 	}
 
 	ret = ad5592r_s_nop(st, &rx);
-	if(ret)
-	{
+	if (ret) {
 		dev_err(&st->spi->dev, "Failed at SPI WR NOP transfer");
 		return ret;
 	}
-
+	
 	*val = get_unaligned_be16(&rx);
-
 	return 0;
 }
 
-static int ad5592r_s_spi_read_adc(struct ad5592r_s_state *st, u8 chan, int *val)
+static int ad5592r_s_spi_read_adc(struct ad5592r_s_state* st, int chan, 
+				  int* val)
 {
 	u16 msg = 0;
 	u16 tx = 0;
@@ -151,10 +154,11 @@ static int ad5592r_s_spi_read_adc(struct ad5592r_s_state *st, u8 chan, int *val)
 	dev_info(&st->spi->dev,"req chan = 0x%x; recv chan = 0x%x", chan, addr);
 
 	if(addr != chan){
-		dev_err(&st->spi->dev, "Requested channel doesn't match read channel");
+		dev_err(&st->spi->dev, 
+			"Requested channel doesn't match read channel");
 		return -EINVAL;
 	}
-
+	
 	tmp &= AD5592R_S_ADC_VAL_MASK;
 	*val = tmp;
 	return 0;
@@ -167,22 +171,22 @@ static int ad5592r_s_read_raw(struct iio_dev *indio_dev,
 			      long mask)
 {
 	struct ad5592r_s_state *st = iio_priv(indio_dev);
-	int ret;
+	int ret = 0;
 
 	switch (mask) {
 	case IIO_CHAN_INFO_RAW:
 		ret = ad5592r_s_spi_read_adc(st, chan->channel, val);
-		if(ret)
+		if (ret) 
 		{
-			dev_err(&st->spi->dev, "Error at read adc %d", 
+			dev_err(&st->spi->dev, "Error ar read ADC_CH%d", 
 				chan->channel);
-			return ret;
+			return ret;	
 		}
 		return IIO_VAL_INT;
+	default:
+		return -EINVAL;
 	}
-	return -EINVAL;
 }
-
 
 static int ad5592r_s_write_raw(struct iio_dev *indio_dev,
 			       struct iio_chan_spec const *chan,
@@ -197,6 +201,69 @@ static int ad5592r_s_write_raw(struct iio_dev *indio_dev,
 
 	return -EINVAL;
 }
+
+// static int ad5592r_s_preenable(struct iio_dev *indio_dev)
+// {
+// 	struct ad5592r_s_state *st = iio_priv(indio_dev);
+// 	int ret;
+// 	u16 tmp = 0;
+
+// 	tmp |= *indio_dev->active_scan_mask;
+// 	tmp |= AD5592R_S_MASK_REP;
+// 	ret = ad5592r_s_spi_write_ctl(st, AD5592R_S_REG_ADC_SEQ, tmp);
+// 	if(ret)
+// 	{
+// 		dev_err(&st->spi->dev, "Failed to set up ADC Seq.");
+// 		return ret;
+// 	}
+
+// 	ret = ad5592r_s_nop(st, NULL);
+// 	if(ret)
+// 	{
+// 		dev_err(&st->spi->dev, "Failed preenable at nop");
+// 		return ret;
+// 	}
+
+// 	return 0;
+// }
+
+static irqreturn_t ad5592r_s_trigger_handler(int irq, void *p)
+{
+	struct iio_poll_func *pf = p;
+	struct iio_dev *indio_dev = pf->indio_dev;
+	struct ad5592r_s_state *st = iio_priv(indio_dev);
+	u16 buff[6];
+	int val;
+	u16 tmp;
+	int ret;
+	int bit = 0;
+	int i = 0;
+
+	for_each_set_bit(bit, indio_dev->active_scan_mask, indio_dev->num_channels)
+	{
+		
+		ret = ad5592r_s_spi_read_adc(st, bit, &val);
+		if (ret) 
+		{
+			dev_err(&st->spi->dev, "Error ar read ADC_CH%d", bit);
+			return ret;	
+		}
+		tmp = get_unaligned_be16(&val);
+		buff[i++] = tmp & AD5592R_S_ADC_VAL_MASK;
+	}
+
+	iio_push_to_buffers(indio_dev, buff);
+	iio_trigger_notify_done(indio_dev->trig);
+
+	return IRQ_HANDLED;
+}
+
+// static int ad5592r_s_predisable(struct iio_dev *indio_dev)
+// {
+// 	struct ad5592r_s_state *st = iio_priv(indio_dev);
+	
+// 	return ad5592r_s_spi_write_ctl(st, AD5592R_S_REG_ADC_SEQ, 0);
+// }
 
 static int ad5592r_s_reg_access(struct iio_dev *indio_dev,
 			        unsigned reg, unsigned writeval,
@@ -216,44 +283,98 @@ static const struct iio_info ad5592r_s_info = {
 	.debugfs_reg_access = &ad5592r_s_reg_access,
 };
 
+static const struct iio_buffer_setup_ops ad5592r_s_buffer_ops = {
+	// .preenable = &ad5592r_s_preenable,
+	// .predisable = &ad5592r_s_predisable,
+};
+
 static const struct iio_chan_spec ad5592r_s_channels[] = {
 	{
 		.type = IIO_VOLTAGE,
 		.channel = 0,
 		.indexed = 1,
 		.info_mask_separate =BIT(IIO_CHAN_INFO_RAW),
+		.scan_index = 0,
+		.scan_type = {
+			.sign = 'u',
+			.realbits = 12,
+			.storagebits = 16,
+			.shift = 0,
+			.endianness = IIO_LE,
+		}
 	},
 	{
 		.type = IIO_VOLTAGE,
 		.channel = 1,
 		.indexed = 1,
 		.info_mask_separate =BIT(IIO_CHAN_INFO_RAW),
+		.scan_index = 1,
+		.scan_type = {
+			.sign = 'u',
+			.realbits = 12,
+			.storagebits = 16,
+			.shift = 0,
+			.endianness = IIO_LE,
+		}
 	},
 	{
 		.type = IIO_VOLTAGE,
 		.channel = 2,
 		.indexed = 1,
 		.info_mask_separate =BIT(IIO_CHAN_INFO_RAW),
+		.scan_index = 2,
+		.scan_type = {
+			.sign = 'u',
+			.realbits = 12,
+			.storagebits = 16,
+			.shift = 0,
+			.endianness = IIO_LE,
+		}
 	},
 	{
 		.type = IIO_VOLTAGE,
 		.channel = 3,
 		.indexed = 1,
 		.info_mask_separate =BIT(IIO_CHAN_INFO_RAW),
+		.scan_index = 3,
+		.scan_type = {
+			.sign = 'u',
+			.realbits = 12,
+			.storagebits = 16,
+			.shift = 0,
+			.endianness = IIO_LE,
+		}
 	},
 	{
 		.type = IIO_VOLTAGE,
 		.channel = 4,
 		.indexed = 1,
 		.info_mask_separate =BIT(IIO_CHAN_INFO_RAW),
+		.scan_index = 4,
+		.scan_type = {
+			.sign = 'u',
+			.realbits = 12,
+			.storagebits = 16,
+			.shift = 0,
+			.endianness = IIO_LE,
+		}
 	},
 	{
 		.type = IIO_VOLTAGE,
 		.channel = 5,
 		.indexed = 1,
 		.info_mask_separate =BIT(IIO_CHAN_INFO_RAW),
+		.scan_index = 5,
+		.scan_type = {
+			.sign = 'u',
+			.realbits = 12,
+			.storagebits = 16,
+			.shift = 0,
+			.endianness = IIO_LE,
+		}
 	}
 };
+
 
 static int ad5592r_s_init(struct iio_dev *indio_dev)
 {
@@ -270,7 +391,7 @@ static int ad5592r_s_init(struct iio_dev *indio_dev)
 	usleep_range(250, 300);
 
 	ret = ad5592r_s_spi_write_ctl(st, AD5592R_S_REG_REF_CFG,
-				    AD5592R_S_MASK_REF_EN);
+				      AD5592R_S_MASK_REF_EN);
 	if(ret)
 	{
 		dev_err(&st->spi->dev, "Failed at power reg write");
@@ -315,6 +436,12 @@ static int ad5592r_s_probe(struct spi_device *spi)
 		return ret;
 	}
 
+	ret = devm_iio_triggered_buffer_setup(&spi->dev, indio_dev, NULL,
+					      &ad5592r_s_trigger_handler,
+					      &ad5592r_s_buffer_ops);
+	if(ret)
+		return ret;
+
 	return devm_iio_device_register(&spi->dev, indio_dev);
 }
 
@@ -325,7 +452,6 @@ static struct spi_driver ad5592r_s_driver = {
 	.probe = ad5592r_s_probe,
 };
 module_spi_driver(ad5592r_s_driver);
-
 
 MODULE_AUTHOR("Alexandru-Teodor Bocioanca <alexbocioanca123@gmail.com>");
 MODULE_DESCRIPTION("Analog Devices ADC Emulator Driver");
