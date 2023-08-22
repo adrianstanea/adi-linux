@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: GPL-2.0+
+/dts-v1/;
+#include "zynq-zybo-z7.dts"
+
+&spi0 {
+	status = "ok";
+
+	ad5592@0 {
+		compatible = "ad5592";
+		reg = <0>;
+		spi-max-frequency = <20000000>;
+		spi-cpol;
+	};
+};
