@@ -142,8 +142,6 @@ struct adis16607_chip_info {
 	u32 accel_max_val;
 	u32 accel_max_scale;
 	u32 temp_scale;
-	u32 deltang_max_val;
-	u32 deltvel_max_val;
 	u32 int_clk_Hz;
 	u16 max_dec;
 	u8 num_sync;
@@ -1023,6 +1021,23 @@ static int adis16607_raw_read(struct iio_dev *indio_dev,
 	return adis_single_conversion(indio_dev, &raw_chan, 0, val);
 }
 
+/* Delta scale = rate scale * 2^13 / 2304 * (dec + 1) / clock */
+static int adis16607_delta_scale(struct adis16607 *st, u32 max_val,
+				 u32 max_scale, int *val, int *val2)
+{
+	u64 scale;
+
+	adis_dev_auto_lock(&st->adis);
+
+	/* 2^13 / 2304 = 32 / 9 */
+	scale = mul_u64_u64_div_u64(max_val * FEMTO,
+				    32ULL * MILLIHZ_PER_HZ * (st->dec + 1),
+				    9ULL * max_scale * st->clk_freq_mHz);
+	iio_val_s64_decompose(scale, val, val2);
+
+	return IIO_VAL_DECIMAL64_FEMTO;
+}
+
 static int adis16607_read_raw(struct iio_dev *indio_dev,
 			      const struct iio_chan_spec *chan,
 			      int *val, int *val2, long info)
@@ -1048,13 +1063,13 @@ static int adis16607_read_raw(struct iio_dev *indio_dev,
 			*val = st->info->temp_scale;
 			return IIO_VAL_INT;
 		case IIO_DELTA_ANGL:
-			*val = st->info->deltang_max_val;
-			*val2 = 23;
-			return IIO_VAL_FRACTIONAL_LOG2;
+			return adis16607_delta_scale(st, st->info->gyro_max_val,
+						     st->info->gyro_max_scale,
+						     val, val2);
 		case IIO_DELTA_VELOCITY:
-			*val = st->info->deltvel_max_val;
-			*val2 = 23;
-			return IIO_VAL_FRACTIONAL_LOG2;
+			return adis16607_delta_scale(st, st->info->accel_max_val,
+						     st->info->accel_max_scale,
+						     val, val2);
 		default:
 			return -EINVAL;
 		}
@@ -1269,8 +1284,6 @@ static const struct adis16607_chip_info adis16607_2_chip_info = {
 	.accel_max_val	= 1,
 	.accel_max_scale = IIO_M_S_2_TO_G(200000),
 	.temp_scale	= 5,
-	.deltang_max_val = IIO_DEGREE_TO_RAD(450),
-	.deltvel_max_val = IIO_G_TO_M_S_2(40),
 	.int_clk_Hz	= 8000,
 	.max_dec	= 65535,
 	.sync_mode	= adis16607_sync_modes,
@@ -1286,8 +1299,6 @@ static const struct adis16607_chip_info adis16607_3_chip_info = {
 	.accel_max_val	= 1,
 	.accel_max_scale = IIO_M_S_2_TO_G(200000),
 	.temp_scale	= 5,
-	.deltang_max_val = IIO_DEGREE_TO_RAD(2000),
-	.deltvel_max_val = IIO_G_TO_M_S_2(40),
 	.int_clk_Hz	= 8000,
 	.max_dec	= 65535,
 	.sync_mode	= adis16607_sync_modes,
