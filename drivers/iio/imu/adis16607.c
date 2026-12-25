@@ -92,9 +92,16 @@
 #define ADIS16607_MAX_FIFO_WM		38
 #define ADIS16607_FIFO_WORDS_PER_SAMPLE	26
 #define ADIS16607_FIFO_DATA_LEN		52
+#define ADIS16607_FIFO_WORDS		1024
+/* Complete samples the FIFO can hold */
+#define ADIS16607_FIFO_MAX_SAMPLES					       \
+	(ADIS16607_FIFO_WORDS / ADIS16607_FIFO_WORDS_PER_SAMPLE)
 
 /* FIFO_DATA read - Half-Duplex: 2-byte command phase, then the FIFO data */
 #define ADIS16607_FIFO_DATA_CMD_SIZE	2
+#define ADIS16607_FIFO_XFER_SIZE					       \
+	(ADIS16607_FIFO_DATA_CMD_SIZE +					       \
+	 ADIS16607_FIFO_MAX_SAMPLES * ADIS16607_FIFO_DATA_LEN)
 
 /* Largest scan: 12 channels of 24 bits stored as 32, plus 16-bit temperature */
 #define ADIS16607_SCAN_DATA_SIZE	(12 * sizeof(s32) + sizeof(s16))
@@ -151,11 +158,9 @@ struct adis16607 {
 	/* IIO buffer for reordered data - sized for max channels */
 	IIO_DECLARE_BUFFER_WITH_TS(u8, data, ADIS16607_SCAN_DATA_SIZE);
 	/* FIFO_DATA command, constant after probe, see adis16607_fifo_pop() */
-	u8 fifo_tx[ADIS16607_FIFO_DATA_CMD_SIZE + ADIS16607_FIFO_DATA_LEN]
-		__aligned(IIO_DMA_MINALIGN);
+	u8 fifo_tx[ADIS16607_FIFO_XFER_SIZE] __aligned(IIO_DMA_MINALIGN);
 	/* Receive buffer used for FIFO pop operations */
-	u8 fifo_buf[ADIS16607_FIFO_DATA_CMD_SIZE + ADIS16607_FIFO_DATA_LEN]
-		__aligned(IIO_DMA_MINALIGN);
+	u8 fifo_buf[ADIS16607_FIFO_XFER_SIZE] __aligned(IIO_DMA_MINALIGN);
 };
 
 enum {
@@ -325,14 +330,19 @@ static const u8 adis16607_fifo_offsets[] = {
 	[ADIS16607_SCAN_TEMP] = 48,
 };
 
-/* Pop one sample from the FIFO into st->fifo_buf with the FIFO_DATA command */
-static int adis16607_fifo_pop(struct adis16607 *st)
+/*
+ * Pop samples from the FIFO into st->fifo_buf with one FIFO_DATA command: the
+ * device returns the next FIFO word for as long as CS is kept low. One
+ * transfer per sample is too slow for the highest output data rates.
+ */
+static int adis16607_fifo_pop(struct adis16607 *st, unsigned int sample_cnt)
 {
 	struct spi_message msg;
 	struct spi_transfer xfer = {
 		.tx_buf = st->fifo_tx,
 		.rx_buf = st->fifo_buf,
-		.len = ADIS16607_FIFO_DATA_CMD_SIZE + ADIS16607_FIFO_DATA_LEN,
+		.len = ADIS16607_FIFO_DATA_CMD_SIZE +
+		       sample_cnt * ADIS16607_FIFO_DATA_LEN,
 	};
 
 	spi_message_init_with_transfers(&msg, &xfer, 1);
@@ -341,14 +351,14 @@ static int adis16607_fifo_pop(struct adis16607 *st)
 }
 
 /*
- * Push the scan just popped into st->fifo_buf. The channels are described as
- * big endian with their value in the upper bits, so the bytes are copied as
- * they come from the device.
+ * Push one sample popped into st->fifo_buf. The channels are described as big
+ * endian with their value in the upper bits, so the bytes are copied as they
+ * come from the device.
  */
-static void adis16607_fifo_push_scan(struct iio_dev *indio_dev, s64 timestamp)
+static void adis16607_fifo_push_scan(struct iio_dev *indio_dev,
+				     const u8 *sample, s64 timestamp)
 {
 	struct adis16607 *st = iio_priv(indio_dev);
-	const u8 *sample = st->fifo_buf + ADIS16607_FIFO_DATA_CMD_SIZE;
 	unsigned int offset = 0;
 	int bit;
 
@@ -417,7 +427,8 @@ static irqreturn_t adis16607_irq_thread(int irq, void *p)
 
 	fifo_timestamp = iio_get_time_ns(indio_dev);
 
-	sample_cnt = word_cnt / ADIS16607_FIFO_WORDS_PER_SAMPLE;
+	sample_cnt = min(word_cnt / ADIS16607_FIFO_WORDS_PER_SAMPLE,
+			 ADIS16607_FIFO_MAX_SAMPLES);
 	if (!sample_cnt)
 		return IRQ_HANDLED;
 
@@ -431,12 +442,15 @@ static irqreturn_t adis16607_irq_thread(int irq, void *p)
 	period_ns = adis16607_sample_period_ns(st);
 	timestamp = fifo_timestamp - (sample_cnt - 1) * period_ns;
 
-	for (unsigned int i = 0; i < sample_cnt; i++) {
-		ret = adis16607_fifo_pop(st);
-		if (ret)
-			goto err;
+	ret = adis16607_fifo_pop(st, sample_cnt);
+	if (ret)
+		goto err;
 
-		adis16607_fifo_push_scan(indio_dev, timestamp);
+	for (unsigned int i = 0; i < sample_cnt; i++) {
+		const u8 *sample = st->fifo_buf + ADIS16607_FIFO_DATA_CMD_SIZE +
+				   i * ADIS16607_FIFO_DATA_LEN;
+
+		adis16607_fifo_push_scan(indio_dev, sample, timestamp);
 		timestamp += period_ns;
 	}
 
