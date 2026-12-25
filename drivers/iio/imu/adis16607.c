@@ -391,6 +391,54 @@ static s64 adis16607_sample_period_ns(struct adis16607 *st)
 }
 
 /*
+ * A full FIFO overwrites its oldest words, not whole samples, and stays
+ * misaligned until it is flushed. The last byte of the inertial words is always
+ * zero in an aligned batch, but not where TEMP and DATA_CNTR end up otherwise.
+ */
+static bool adis16607_fifo_aligned(struct adis16607 *st, unsigned int sample_cnt)
+{
+	const u8 *sample = st->fifo_buf + ADIS16607_FIFO_DATA_CMD_SIZE;
+
+	for (; sample_cnt--; sample += ADIS16607_FIFO_DATA_LEN) {
+		for (unsigned int i = 0; i < ADIS16607_SCAN_TEMP; i++) {
+			if (sample[adis16607_fifo_offsets[i] + 3])
+				return false;
+		}
+	}
+
+	return true;
+}
+
+/* Called with the adis lock held */
+static int adis16607_fifo_restart(struct adis16607 *st)
+{
+	struct adis *adis = &st->adis;
+	u16 threshold, diag_stat;
+	int ret;
+
+	/* Flush FIFO to start clean */
+	ret = __adis_write_reg_16(adis, ADIS16607_REG_USER_FIFO_CFG,
+				  ADIS16607_FIFO_FLUSH_MASK);
+	if (ret)
+		return ret;
+
+	/*
+	 * DEV_NOK stays asserted until DIAG_STAT is read, so drop the
+	 * flags latched while the interrupt was masked. Do it before
+	 * the FIFO is enabled, so a FIFO_THR_MET latched right after
+	 * is not cleared here.
+	 */
+	ret = __adis_read_reg_16(adis, ADIS16607_REG_DIAG_STAT, &diag_stat);
+	if (ret)
+		return ret;
+
+	/* Enable FIFO with watermark threshold (in word count) */
+	threshold = st->fifo_watermark * ADIS16607_FIFO_WORDS_PER_SAMPLE;
+	return __adis_write_reg_16(adis, ADIS16607_REG_USER_FIFO_CFG,
+				   threshold & ADIS16607_FIFO_THR_MASK);
+}
+
+/*
  * Drain the device FIFO. DEV_NOK raises the interrupt on any DIAG_STAT flag,
  * not just FIFO_THRESH_MET - the DIAG_STAT read below both checks which flag
  * raised it and clears the latched status, and must happen before any FIFO
@@ -427,8 +475,10 @@ static irqreturn_t adis16607_irq_thread(int irq, void *p)
 
 	fifo_timestamp = iio_get_time_ns(indio_dev);
 
-	sample_cnt = min(word_cnt / ADIS16607_FIFO_WORDS_PER_SAMPLE,
-			 ADIS16607_FIFO_MAX_SAMPLES);
+	if (word_cnt > ADIS16607_FIFO_MAX_SAMPLES * ADIS16607_FIFO_WORDS_PER_SAMPLE)
+		goto overflow;
+
+	sample_cnt = word_cnt / ADIS16607_FIFO_WORDS_PER_SAMPLE;
 	if (!sample_cnt)
 		return IRQ_HANDLED;
 
@@ -446,6 +496,10 @@ static irqreturn_t adis16607_irq_thread(int irq, void *p)
 	if (ret)
 		goto err;
 
+	/* The FIFO may also have overflowed after its words were counted */
+	if (!adis16607_fifo_aligned(st, sample_cnt))
+		goto overflow;
+
 	for (unsigned int i = 0; i < sample_cnt; i++) {
 		const u8 *sample = st->fifo_buf + ADIS16607_FIFO_DATA_CMD_SIZE +
 				   i * ADIS16607_FIFO_DATA_LEN;
@@ -455,6 +509,12 @@ static irqreturn_t adis16607_irq_thread(int irq, void *p)
 	}
 
 	return IRQ_HANDLED;
+
+overflow:
+	dev_warn_ratelimited(&st->adis.spi->dev, "FIFO overflow, samples lost\n");
+	ret = adis16607_fifo_restart(st);
+	if (!ret)
+		return IRQ_HANDLED;
 
 err:
 	/*
@@ -511,30 +571,10 @@ static int adis16607_buffer_postenable(struct iio_dev *indio_dev)
 {
 	struct adis16607 *st = iio_priv(indio_dev);
 	struct adis *adis = &st->adis;
-	u16 threshold, diag_stat;
 	int ret;
 
 	adis_dev_auto_scoped_lock(adis) {
-		/* Flush FIFO to start clean */
-		ret = __adis_write_reg_16(adis, ADIS16607_REG_USER_FIFO_CFG,
-					  ADIS16607_FIFO_FLUSH_MASK);
-		if (ret)
-			return ret;
-
-		/*
-		 * DEV_NOK stays asserted until DIAG_STAT is read, so drop the
-		 * flags latched while the interrupt was masked. Do it before
-		 * the FIFO is enabled, so a FIFO_THR_MET latched right after
-		 * is not cleared here.
-		 */
-		ret = __adis_read_reg_16(adis, ADIS16607_REG_DIAG_STAT, &diag_stat);
-		if (ret)
-			return ret;
-
-		/* Enable FIFO with watermark threshold (in word count) */
-		threshold = st->fifo_watermark * ADIS16607_FIFO_WORDS_PER_SAMPLE;
-		ret = __adis_write_reg_16(adis, ADIS16607_REG_USER_FIFO_CFG,
-					  threshold & ADIS16607_FIFO_THR_MASK);
+		ret = adis16607_fifo_restart(st);
 		if (ret)
 			return ret;
 	}
