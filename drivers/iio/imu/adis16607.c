@@ -156,6 +156,7 @@ struct adis16607 {
 	u16 sync_scale;
 	u16 dec;
 	u16 fifo_watermark;
+	s64 last_timestamp;	/* newest sample pushed, 0 if none */
 	/* IIO buffer for reordered data - sized for max channels */
 	IIO_DECLARE_BUFFER_WITH_TS(u8, data, ADIS16607_SCAN_DATA_SIZE);
 	/* FIFO_DATA command, constant after probe, see adis16607_fifo_pop() */
@@ -417,6 +418,8 @@ static int adis16607_fifo_restart(struct adis16607 *st)
 	u16 threshold, diag_stat;
 	int ret;
 
+	st->last_timestamp = 0;
+
 	/* Flush FIFO to start clean */
 	ret = __adis_write_reg_16(adis, ADIS16607_REG_USER_FIFO_CFG,
 				  ADIS16607_FIFO_FLUSH_MASK);
@@ -488,10 +491,15 @@ static irqreturn_t adis16607_irq_thread(int irq, void *p)
 	 * newest sample counted. The FIFO pops oldest-first, so back-date the
 	 * first popped sample by the batch duration: the loop then counts up
 	 * to fifo_timestamp for the newest sample, instead of projecting past
-	 * it.
+	 * it. Once there is a previous batch, spread the samples evenly from
+	 * its end, so that the timestamps never go backwards.
 	 */
-	period_ns = adis16607_sample_period_ns(st);
+	if (st->last_timestamp)
+		period_ns = div_s64(fifo_timestamp - st->last_timestamp, sample_cnt);
+	else
+		period_ns = adis16607_sample_period_ns(st);
 	timestamp = fifo_timestamp - (sample_cnt - 1) * period_ns;
+	st->last_timestamp = fifo_timestamp;
 
 	ret = adis16607_fifo_pop(st, sample_cnt);
 	if (ret)
