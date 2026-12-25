@@ -17,7 +17,9 @@
 #include <linux/iio/sysfs.h>
 #include <linux/interrupt.h>
 #include <linux/irq.h>
+#include <linux/ktime.h>
 #include <linux/math.h>
+#include <linux/math64.h>
 #include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/property.h>
@@ -48,6 +50,7 @@
 #define ADIS16607_REG_Y_DELTANG		0x1A
 #define ADIS16607_REG_Z_DELTANG		0x1C
 #define ADIS16607_REG_TEMP		0x20
+#define ADIS16607_REG_DATA_CNTR		0x22
 #define ADIS16607_REG_FIFO_WORD_CNT	0x2B
 #define ADIS16607_REG_USER_GPIO_CFG	0x2F
 #define ADIS16607_REG_SPI_HALFDUPLEX	0x32
@@ -1291,6 +1294,42 @@ static const struct adis16607_chip_info adis16607_3_chip_info = {
 	.num_sync	= ARRAY_SIZE(adis16607_sync_modes),
 };
 
+/*
+ * The internal clock is anywhere from 8000 Hz to 11000 Hz, depending on the
+ * part. Measure it with DATA_CNTR, which counts output samples: there is no
+ * decimation yet after the reset done at probe.
+ */
+static int adis16607_measure_int_clk(struct adis16607 *st)
+{
+	u16 start, end;
+	ktime_t t0;
+	u64 clk;
+	int ret;
+
+	ret = adis_read_reg_16(&st->adis, ADIS16607_REG_DATA_CNTR, &start);
+	if (ret)
+		return ret;
+
+	t0 = ktime_get();
+	msleep(100);
+
+	ret = adis_read_reg_16(&st->adis, ADIS16607_REG_DATA_CNTR, &end);
+	if (ret)
+		return ret;
+
+	clk = (u16)(end - start) * (u64)NSEC_PER_SEC * MILLIHZ_PER_HZ;
+	clk = div64_u64(clk, ktime_to_ns(ktime_sub(ktime_get(), t0)));
+	if (clk < 7900 * MILLIHZ_PER_HZ || clk > 11100 * MILLIHZ_PER_HZ) {
+		dev_warn(&st->adis.spi->dev,
+			 "implausible internal clock %llu mHz, using 9750 Hz\n", clk);
+		clk = 9750 * MILLIHZ_PER_HZ;
+	}
+
+	st->clk_freq_mHz = clk;
+
+	return 0;
+}
+
 static int adis16607_config_clk(struct adis16607 *st)
 {
 	const struct adis16607_sync *sync_mode_data = NULL;
@@ -1374,7 +1413,9 @@ static int adis16607_config_clk(struct adis16607 *st)
 		st->clk_freq_mHz = st->ext_clk_Hz * MILLIHZ_PER_HZ;
 		break;
 	default:
-		st->clk_freq_mHz = st->info->int_clk_Hz * MILLIHZ_PER_HZ;
+		ret = adis16607_measure_int_clk(st);
+		if (ret)
+			return ret;
 		break;
 	}
 
