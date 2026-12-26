@@ -96,6 +96,8 @@
 #define ADIS16607_FIFO_WORDS_PER_SAMPLE	26
 #define ADIS16607_FIFO_DATA_LEN		52
 #define ADIS16607_FIFO_WORDS		1024
+/* One is enough, unless it meets the moment a sample is stored */
+#define ADIS16607_FIFO_FLUSH_TRIES	10
 /* Complete samples the FIFO can hold */
 #define ADIS16607_FIFO_MAX_SAMPLES					       \
 	(ADIS16607_FIFO_WORDS / ADIS16607_FIFO_WORDS_PER_SAMPLE)
@@ -411,35 +413,53 @@ static bool adis16607_fifo_aligned(struct adis16607 *st, unsigned int sample_cnt
 	return true;
 }
 
-/* Called with the adis lock held */
+/*
+ * Empty the FIFO, which must be enabled, and leave it enabled. A flush that hits
+ * the device while it stores a sample leaves part of that sample in the FIFO.
+ * The word count shows it, so check it and try again. Called with the adis lock
+ * held.
+ */
 static int adis16607_fifo_restart(struct adis16607 *st)
 {
 	struct adis *adis = &st->adis;
-	u16 threshold, diag_stat;
+	u16 threshold, diag_stat, word_cnt;
 	int ret;
 
 	st->last_timestamp = 0;
 
-	/* Flush FIFO to start clean */
-	ret = __adis_write_reg_16(adis, ADIS16607_REG_USER_FIFO_CFG,
-				  ADIS16607_FIFO_FLUSH_MASK);
-	if (ret)
-		return ret;
-
 	/*
 	 * DEV_NOK stays asserted until DIAG_STAT is read, so drop the
-	 * flags latched while the interrupt was masked. Do it before
-	 * the FIFO is enabled, so a FIFO_THR_MET latched right after
-	 * is not cleared here.
+	 * flags latched while the interrupt was masked. Do it before the
+	 * flush, so a FIFO_THR_MET latched right after is not cleared here.
 	 */
 	ret = __adis_read_reg_16(adis, ADIS16607_REG_DIAG_STAT, &diag_stat);
 	if (ret)
 		return ret;
 
-	/* Enable FIFO with watermark threshold (in word count) */
+	/* Watermark threshold in word count */
 	threshold = st->fifo_watermark * ADIS16607_FIFO_WORDS_PER_SAMPLE;
-	return __adis_write_reg_16(adis, ADIS16607_REG_USER_FIFO_CFG,
-				   threshold & ADIS16607_FIFO_THR_MASK);
+
+	for (unsigned int i = 0; i < ADIS16607_FIFO_FLUSH_TRIES; i++) {
+		/* A growing delay, so as not to keep step with the samples */
+		if (i)
+			fsleep(10 * i);
+
+		ret = __adis_write_reg_16(adis, ADIS16607_REG_USER_FIFO_CFG,
+					  ADIS16607_FIFO_FLUSH_MASK |
+					  (threshold & ADIS16607_FIFO_THR_MASK));
+		if (ret)
+			return ret;
+
+		ret = __adis_read_reg_16(adis, ADIS16607_REG_FIFO_WORD_CNT,
+					 &word_cnt);
+		if (ret)
+			return ret;
+
+		if (word_cnt % ADIS16607_FIFO_WORDS_PER_SAMPLE == 0)
+			return 0;
+	}
+
+	return -EIO;
 }
 
 /*
@@ -583,6 +603,16 @@ static int adis16607_buffer_postenable(struct iio_dev *indio_dev)
 	int ret;
 
 	adis_dev_auto_scoped_lock(adis) {
+		/*
+		 * The last stop may have left the FIFO in a bad state, which
+		 * a flush only repairs while the FIFO is enabled.
+		 */
+		ret = __adis_write_reg_16(adis, ADIS16607_REG_USER_FIFO_CFG,
+					  st->fifo_watermark *
+					  ADIS16607_FIFO_WORDS_PER_SAMPLE);
+		if (ret)
+			return ret;
+
 		ret = adis16607_fifo_restart(st);
 		if (ret)
 			return ret;
@@ -622,9 +652,8 @@ static int adis16607_buffer_postdisable(struct iio_dev *indio_dev)
 		return ret;
 
 	/*
-	 * Leave the device clean at the end of a session, so the next one
-	 * does not start on leftover samples and a still-latched
-	 * FIFO_THR_MET.
+	 * Drop the leftover samples and a still-latched FIFO_THR_MET. The
+	 * FIFO may be left in a bad state, the next start repairs that.
 	 */
 	ret = __adis_write_reg_16(adis, ADIS16607_REG_USER_FIFO_CFG,
 				  ADIS16607_FIFO_FLUSH_MASK);
