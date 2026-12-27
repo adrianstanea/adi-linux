@@ -17,7 +17,9 @@
 #include <linux/iio/sysfs.h>
 #include <linux/interrupt.h>
 #include <linux/irq.h>
+#include <linux/ktime.h>
 #include <linux/math.h>
+#include <linux/math64.h>
 #include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/property.h>
@@ -48,6 +50,7 @@
 #define ADIS16607_REG_Y_DELTANG		0x1A
 #define ADIS16607_REG_Z_DELTANG		0x1C
 #define ADIS16607_REG_TEMP		0x20
+#define ADIS16607_REG_DATA_CNTR		0x22
 #define ADIS16607_REG_FIFO_WORD_CNT	0x2B
 #define ADIS16607_REG_USER_GPIO_CFG	0x2F
 #define ADIS16607_REG_SPI_HALFDUPLEX	0x32
@@ -89,12 +92,21 @@
 #define ADIS16607_DIAG_SYNC_LOST	BIT(2)
 
 /* FIFO limits */
-#define ADIS16607_MAX_FIFO_WM		38
+#define ADIS16607_MAX_FIFO_WM		26
 #define ADIS16607_FIFO_WORDS_PER_SAMPLE	26
 #define ADIS16607_FIFO_DATA_LEN		52
+#define ADIS16607_FIFO_WORDS		1024
+/* One is enough, unless it meets the moment a sample is stored */
+#define ADIS16607_FIFO_FLUSH_TRIES	10
+/* Complete samples the FIFO can hold */
+#define ADIS16607_FIFO_MAX_SAMPLES					       \
+	(ADIS16607_FIFO_WORDS / ADIS16607_FIFO_WORDS_PER_SAMPLE)
 
 /* FIFO_DATA read - Half-Duplex: 2-byte command phase, then the FIFO data */
 #define ADIS16607_FIFO_DATA_CMD_SIZE	2
+#define ADIS16607_FIFO_XFER_SIZE					       \
+	(ADIS16607_FIFO_DATA_CMD_SIZE +					       \
+	 ADIS16607_FIFO_MAX_SAMPLES * ADIS16607_FIFO_DATA_LEN)
 
 /* Largest scan: 12 channels of 24 bits stored as 32, plus 16-bit temperature */
 #define ADIS16607_SCAN_DATA_SIZE	(12 * sizeof(s32) + sizeof(s16))
@@ -132,8 +144,6 @@ struct adis16607_chip_info {
 	u32 accel_max_val;
 	u32 accel_max_scale;
 	u32 temp_scale;
-	u32 deltang_max_val;
-	u32 deltvel_max_val;
 	u32 int_clk_Hz;
 	u16 max_dec;
 	u8 num_sync;
@@ -148,14 +158,13 @@ struct adis16607 {
 	u16 sync_scale;
 	u16 dec;
 	u16 fifo_watermark;
+	s64 last_timestamp;	/* newest sample pushed, 0 if none */
 	/* IIO buffer for reordered data - sized for max channels */
 	IIO_DECLARE_BUFFER_WITH_TS(u8, data, ADIS16607_SCAN_DATA_SIZE);
 	/* FIFO_DATA command, constant after probe, see adis16607_fifo_pop() */
-	u8 fifo_tx[ADIS16607_FIFO_DATA_CMD_SIZE + ADIS16607_FIFO_DATA_LEN]
-		__aligned(IIO_DMA_MINALIGN);
+	u8 fifo_tx[ADIS16607_FIFO_XFER_SIZE] __aligned(IIO_DMA_MINALIGN);
 	/* Receive buffer used for FIFO pop operations */
-	u8 fifo_buf[ADIS16607_FIFO_DATA_CMD_SIZE + ADIS16607_FIFO_DATA_LEN]
-		__aligned(IIO_DMA_MINALIGN);
+	u8 fifo_buf[ADIS16607_FIFO_XFER_SIZE] __aligned(IIO_DMA_MINALIGN);
 };
 
 enum {
@@ -325,14 +334,19 @@ static const u8 adis16607_fifo_offsets[] = {
 	[ADIS16607_SCAN_TEMP] = 48,
 };
 
-/* Pop one sample from the FIFO into st->fifo_buf with the FIFO_DATA command */
-static int adis16607_fifo_pop(struct adis16607 *st)
+/*
+ * Pop samples from the FIFO into st->fifo_buf with one FIFO_DATA command: the
+ * device returns the next FIFO word for as long as CS is kept low. One
+ * transfer per sample is too slow for the highest output data rates.
+ */
+static int adis16607_fifo_pop(struct adis16607 *st, unsigned int sample_cnt)
 {
 	struct spi_message msg;
 	struct spi_transfer xfer = {
 		.tx_buf = st->fifo_tx,
 		.rx_buf = st->fifo_buf,
-		.len = ADIS16607_FIFO_DATA_CMD_SIZE + ADIS16607_FIFO_DATA_LEN,
+		.len = ADIS16607_FIFO_DATA_CMD_SIZE +
+		       sample_cnt * ADIS16607_FIFO_DATA_LEN,
 	};
 
 	spi_message_init_with_transfers(&msg, &xfer, 1);
@@ -341,14 +355,14 @@ static int adis16607_fifo_pop(struct adis16607 *st)
 }
 
 /*
- * Push the scan just popped into st->fifo_buf. The channels are described as
- * big endian with their value in the upper bits, so the bytes are copied as
- * they come from the device.
+ * Push one sample popped into st->fifo_buf. The channels are described as big
+ * endian with their value in the upper bits, so the bytes are copied as they
+ * come from the device.
  */
-static void adis16607_fifo_push_scan(struct iio_dev *indio_dev, s64 timestamp)
+static void adis16607_fifo_push_scan(struct iio_dev *indio_dev,
+				     const u8 *sample, s64 timestamp)
 {
 	struct adis16607 *st = iio_priv(indio_dev);
-	const u8 *sample = st->fifo_buf + ADIS16607_FIFO_DATA_CMD_SIZE;
 	unsigned int offset = 0;
 	int bit;
 
@@ -378,6 +392,74 @@ static s64 adis16607_sample_period_ns(struct adis16607 *st)
 	period_ns *= st->dec + 1;
 
 	return DIV_ROUND_CLOSEST_ULL(period_ns, st->clk_freq_mHz);
+}
+
+/*
+ * A full FIFO overwrites its oldest words, not whole samples, and stays
+ * misaligned until it is flushed. The last byte of the inertial words is always
+ * zero in an aligned batch, but not where TEMP and DATA_CNTR end up otherwise.
+ */
+static bool adis16607_fifo_aligned(struct adis16607 *st, unsigned int sample_cnt)
+{
+	const u8 *sample = st->fifo_buf + ADIS16607_FIFO_DATA_CMD_SIZE;
+
+	for (; sample_cnt--; sample += ADIS16607_FIFO_DATA_LEN) {
+		for (unsigned int i = 0; i < ADIS16607_SCAN_TEMP; i++) {
+			if (sample[adis16607_fifo_offsets[i] + 3])
+				return false;
+		}
+	}
+
+	return true;
+}
+
+/*
+ * Empty the FIFO, which must be enabled, and leave it enabled. A flush that hits
+ * the device while it stores a sample leaves part of that sample in the FIFO.
+ * The word count shows it, so check it and try again. Called with the adis lock
+ * held.
+ */
+static int adis16607_fifo_restart(struct adis16607 *st)
+{
+	struct adis *adis = &st->adis;
+	u16 threshold, diag_stat, word_cnt;
+	int ret;
+
+	st->last_timestamp = 0;
+
+	/*
+	 * DEV_NOK stays asserted until DIAG_STAT is read, so drop the
+	 * flags latched while the interrupt was masked. Do it before the
+	 * flush, so a FIFO_THR_MET latched right after is not cleared here.
+	 */
+	ret = __adis_read_reg_16(adis, ADIS16607_REG_DIAG_STAT, &diag_stat);
+	if (ret)
+		return ret;
+
+	/* Watermark threshold in word count */
+	threshold = st->fifo_watermark * ADIS16607_FIFO_WORDS_PER_SAMPLE;
+
+	for (unsigned int i = 0; i < ADIS16607_FIFO_FLUSH_TRIES; i++) {
+		/* A growing delay, so as not to keep step with the samples */
+		if (i)
+			fsleep(10 * i);
+
+		ret = __adis_write_reg_16(adis, ADIS16607_REG_USER_FIFO_CFG,
+					  ADIS16607_FIFO_FLUSH_MASK |
+					  (threshold & ADIS16607_FIFO_THR_MASK));
+		if (ret)
+			return ret;
+
+		ret = __adis_read_reg_16(adis, ADIS16607_REG_FIFO_WORD_CNT,
+					 &word_cnt);
+		if (ret)
+			return ret;
+
+		if (word_cnt % ADIS16607_FIFO_WORDS_PER_SAMPLE == 0)
+			return 0;
+	}
+
+	return -EIO;
 }
 
 /*
@@ -417,6 +499,9 @@ static irqreturn_t adis16607_irq_thread(int irq, void *p)
 
 	fifo_timestamp = iio_get_time_ns(indio_dev);
 
+	if (word_cnt > ADIS16607_FIFO_MAX_SAMPLES * ADIS16607_FIFO_WORDS_PER_SAMPLE)
+		goto overflow;
+
 	sample_cnt = word_cnt / ADIS16607_FIFO_WORDS_PER_SAMPLE;
 	if (!sample_cnt)
 		return IRQ_HANDLED;
@@ -426,21 +511,39 @@ static irqreturn_t adis16607_irq_thread(int irq, void *p)
 	 * newest sample counted. The FIFO pops oldest-first, so back-date the
 	 * first popped sample by the batch duration: the loop then counts up
 	 * to fifo_timestamp for the newest sample, instead of projecting past
-	 * it.
+	 * it. Once there is a previous batch, spread the samples evenly from
+	 * its end, so that the timestamps never go backwards.
 	 */
-	period_ns = adis16607_sample_period_ns(st);
+	if (st->last_timestamp)
+		period_ns = div_s64(fifo_timestamp - st->last_timestamp, sample_cnt);
+	else
+		period_ns = adis16607_sample_period_ns(st);
 	timestamp = fifo_timestamp - (sample_cnt - 1) * period_ns;
+	st->last_timestamp = fifo_timestamp;
+
+	ret = adis16607_fifo_pop(st, sample_cnt);
+	if (ret)
+		goto err;
+
+	/* The FIFO may also have overflowed after its words were counted */
+	if (!adis16607_fifo_aligned(st, sample_cnt))
+		goto overflow;
 
 	for (unsigned int i = 0; i < sample_cnt; i++) {
-		ret = adis16607_fifo_pop(st);
-		if (ret)
-			goto err;
+		const u8 *sample = st->fifo_buf + ADIS16607_FIFO_DATA_CMD_SIZE +
+				   i * ADIS16607_FIFO_DATA_LEN;
 
-		adis16607_fifo_push_scan(indio_dev, timestamp);
+		adis16607_fifo_push_scan(indio_dev, sample, timestamp);
 		timestamp += period_ns;
 	}
 
 	return IRQ_HANDLED;
+
+overflow:
+	dev_warn_ratelimited(&st->adis.spi->dev, "FIFO overflow, samples lost\n");
+	ret = adis16607_fifo_restart(st);
+	if (!ret)
+		return IRQ_HANDLED;
 
 err:
 	/*
@@ -497,30 +600,20 @@ static int adis16607_buffer_postenable(struct iio_dev *indio_dev)
 {
 	struct adis16607 *st = iio_priv(indio_dev);
 	struct adis *adis = &st->adis;
-	u16 threshold, diag_stat;
 	int ret;
 
 	adis_dev_auto_scoped_lock(adis) {
-		/* Flush FIFO to start clean */
-		ret = __adis_write_reg_16(adis, ADIS16607_REG_USER_FIFO_CFG,
-					  ADIS16607_FIFO_FLUSH_MASK);
-		if (ret)
-			return ret;
-
 		/*
-		 * DEV_NOK stays asserted until DIAG_STAT is read, so drop the
-		 * flags latched while the interrupt was masked. Do it before
-		 * the FIFO is enabled, so a FIFO_THR_MET latched right after
-		 * is not cleared here.
+		 * The last stop may have left the FIFO in a bad state, which
+		 * a flush only repairs while the FIFO is enabled.
 		 */
-		ret = __adis_read_reg_16(adis, ADIS16607_REG_DIAG_STAT, &diag_stat);
+		ret = __adis_write_reg_16(adis, ADIS16607_REG_USER_FIFO_CFG,
+					  st->fifo_watermark *
+					  ADIS16607_FIFO_WORDS_PER_SAMPLE);
 		if (ret)
 			return ret;
 
-		/* Enable FIFO with watermark threshold (in word count) */
-		threshold = st->fifo_watermark * ADIS16607_FIFO_WORDS_PER_SAMPLE;
-		ret = __adis_write_reg_16(adis, ADIS16607_REG_USER_FIFO_CFG,
-					  threshold & ADIS16607_FIFO_THR_MASK);
+		ret = adis16607_fifo_restart(st);
 		if (ret)
 			return ret;
 	}
@@ -559,9 +652,8 @@ static int adis16607_buffer_postdisable(struct iio_dev *indio_dev)
 		return ret;
 
 	/*
-	 * Leave the device clean at the end of a session, so the next one
-	 * does not start on leftover samples and a still-latched
-	 * FIFO_THR_MET.
+	 * Drop the leftover samples and a still-latched FIFO_THR_MET. The
+	 * FIFO may be left in a bad state, the next start repairs that.
 	 */
 	ret = __adis_write_reg_16(adis, ADIS16607_REG_USER_FIFO_CFG,
 				  ADIS16607_FIFO_FLUSH_MASK);
@@ -966,6 +1058,23 @@ static int adis16607_raw_read(struct iio_dev *indio_dev,
 	return adis_single_conversion(indio_dev, &raw_chan, 0, val);
 }
 
+/* Delta scale = rate scale * 2^13 / 2304 * (dec + 1) / clock */
+static int adis16607_delta_scale(struct adis16607 *st, u32 max_val,
+				 u32 max_scale, int *val, int *val2)
+{
+	u64 scale;
+
+	adis_dev_auto_lock(&st->adis);
+
+	/* 2^13 / 2304 = 32 / 9 */
+	scale = mul_u64_u64_div_u64(max_val * FEMTO,
+				    32ULL * MILLIHZ_PER_HZ * (st->dec + 1),
+				    9ULL * max_scale * st->clk_freq_mHz);
+	iio_val_s64_decompose(scale, val, val2);
+
+	return IIO_VAL_DECIMAL64_FEMTO;
+}
+
 static int adis16607_read_raw(struct iio_dev *indio_dev,
 			      const struct iio_chan_spec *chan,
 			      int *val, int *val2, long info)
@@ -991,13 +1100,13 @@ static int adis16607_read_raw(struct iio_dev *indio_dev,
 			*val = st->info->temp_scale;
 			return IIO_VAL_INT;
 		case IIO_DELTA_ANGL:
-			*val = st->info->deltang_max_val;
-			*val2 = 23;
-			return IIO_VAL_FRACTIONAL_LOG2;
+			return adis16607_delta_scale(st, st->info->gyro_max_val,
+						     st->info->gyro_max_scale,
+						     val, val2);
 		case IIO_DELTA_VELOCITY:
-			*val = st->info->deltvel_max_val;
-			*val2 = 23;
-			return IIO_VAL_FRACTIONAL_LOG2;
+			return adis16607_delta_scale(st, st->info->accel_max_val,
+						     st->info->accel_max_scale,
+						     val, val2);
 		default:
 			return -EINVAL;
 		}
@@ -1207,13 +1316,11 @@ static const struct adis16607_chip_info adis16607_2_chip_info = {
 	.channels	= adis16607_channels,
 	.num_channels	= ARRAY_SIZE(adis16607_channels),
 	.name		= "adis16607-2",
-	.gyro_max_val	= IIO_DEGREE_TO_RAD(450),
-	.gyro_max_scale	= 30000 << 8,
-	.accel_max_val	= IIO_G_TO_M_S_2(40),
-	.accel_max_scale = 31250 << 8,
+	.gyro_max_val	= 1,
+	.gyro_max_scale	= IIO_RAD_TO_DEGREE(16000),
+	.accel_max_val	= 1,
+	.accel_max_scale = IIO_M_S_2_TO_G(200000),
 	.temp_scale	= 5,
-	.deltang_max_val = IIO_DEGREE_TO_RAD(450),
-	.deltvel_max_val = IIO_G_TO_M_S_2(40),
 	.int_clk_Hz	= 8000,
 	.max_dec	= 65535,
 	.sync_mode	= adis16607_sync_modes,
@@ -1224,18 +1331,52 @@ static const struct adis16607_chip_info adis16607_3_chip_info = {
 	.channels	= adis16607_channels,
 	.num_channels	= ARRAY_SIZE(adis16607_channels),
 	.name		= "adis16607-3",
-	.gyro_max_val	= IIO_DEGREE_TO_RAD(2000),
-	.gyro_max_scale	= 31250 << 8,
-	.accel_max_val	= IIO_G_TO_M_S_2(40),
-	.accel_max_scale = 31250 << 8,
+	.gyro_max_val	= 1,
+	.gyro_max_scale	= IIO_RAD_TO_DEGREE(4000),
+	.accel_max_val	= 1,
+	.accel_max_scale = IIO_M_S_2_TO_G(200000),
 	.temp_scale	= 5,
-	.deltang_max_val = IIO_DEGREE_TO_RAD(2000),
-	.deltvel_max_val = IIO_G_TO_M_S_2(40),
 	.int_clk_Hz	= 8000,
 	.max_dec	= 65535,
 	.sync_mode	= adis16607_sync_modes,
 	.num_sync	= ARRAY_SIZE(adis16607_sync_modes),
 };
+
+/*
+ * The internal clock is anywhere from 8000 Hz to 11000 Hz, depending on the
+ * part. Measure it with DATA_CNTR, which counts output samples: there is no
+ * decimation yet after the reset done at probe.
+ */
+static int adis16607_measure_int_clk(struct adis16607 *st)
+{
+	u16 start, end;
+	ktime_t t0;
+	u64 clk;
+	int ret;
+
+	ret = adis_read_reg_16(&st->adis, ADIS16607_REG_DATA_CNTR, &start);
+	if (ret)
+		return ret;
+
+	t0 = ktime_get();
+	msleep(100);
+
+	ret = adis_read_reg_16(&st->adis, ADIS16607_REG_DATA_CNTR, &end);
+	if (ret)
+		return ret;
+
+	clk = (u16)(end - start) * (u64)NSEC_PER_SEC * MILLIHZ_PER_HZ;
+	clk = div64_u64(clk, ktime_to_ns(ktime_sub(ktime_get(), t0)));
+	if (clk < 7900 * MILLIHZ_PER_HZ || clk > 11100 * MILLIHZ_PER_HZ) {
+		dev_warn(&st->adis.spi->dev,
+			 "implausible internal clock %llu mHz, using 9750 Hz\n", clk);
+		clk = 9750 * MILLIHZ_PER_HZ;
+	}
+
+	st->clk_freq_mHz = clk;
+
+	return 0;
+}
 
 static int adis16607_config_clk(struct adis16607 *st)
 {
@@ -1320,7 +1461,9 @@ static int adis16607_config_clk(struct adis16607 *st)
 		st->clk_freq_mHz = st->ext_clk_Hz * MILLIHZ_PER_HZ;
 		break;
 	default:
-		st->clk_freq_mHz = st->info->int_clk_Hz * MILLIHZ_PER_HZ;
+		ret = adis16607_measure_int_clk(st);
+		if (ret)
+			return ret;
 		break;
 	}
 
